@@ -1,0 +1,215 @@
+name: sgl-omni
+
+# Generic SGLang-Omni inference server
+# ====================================
+#
+# MODEL:
+#   SGLANG_OMNI_MODEL_PATH must be explicitly supplied.
+#
+#   Preferred: ordinary local Hugging Face repository directory:
+#
+#     SGLANG_OMNI_MODEL_PATH=/models/MyModelRepo
+#
+#   The model directory must contain the normal repository contents
+#   (config.json, tokenizer/config files, weights, etc.).
+#
+#   Hugging Face runtime network access is DISABLED.
+#
+# HF CACHE:
+#   /hf-cache is the read-only synthetic Hugging Face Hub cache produced by
+#   hf-cache-mapper. It exists only for dependencies which internally insist
+#   on resolving "Owner/RepoName" through huggingface_hub.
+#
+# START:
+#   SGLANG_OMNI_MODEL_PATH=/models/MyModelRepo docker compose up -d --build
+#
+# ACCESS:
+#   Host:       http://127.0.0.1:8699
+#   OpenAI API: http://127.0.0.1:8699/v1
+#   Containers: http://sgl-omni:8699/v1
+#
+# VALIDATE:
+#   curl -fsS http://127.0.0.1:8699/health | jq .
+#   curl -fsS http://127.0.0.1:8699/v1/models | jq .
+#
+# TAILSCALE:
+#   tailscale serve --bg --https=443 \
+#     --set-path=/omni http://127.0.0.1:8699
+#
+#   Remote API:
+#     https://YOUR-HOST.tailnet.ts.net/omni/v1
+#
+# Optional:
+#   SGLANG_OMNI_EXTRA_ARGS='--some-flag value'
+#
+# Build overrides:
+#   SGLANG_OMNI_VERSION=0.1.3
+#   SGLANG_OMNI_BASE_IMAGE=hongccc/sglang-omni:dev
+#
+# Runtime path overrides:
+#   SGLANG_OMNI_MODELS_PATH=/home/evan/Models
+#   HF_CACHE_PATH=/home/evan/.hf-cache
+#   SGLANG_OMNI_PORT=8699
+
+
+networks:
+  ai-backend:
+    external: true
+
+
+services:
+  sgl-omni:
+    build:
+      context: .
+      args:
+        # Current image named by upstream's Docker installation documentation.
+        # Override with a digest-pinned image when desired.
+        SGLANG_OMNI_BASE_IMAGE: ${SGLANG_OMNI_BASE_IMAGE:-hongccc/sglang-omni:dev}
+
+        # Install an actual SGLang-Omni release into the image at BUILD time.
+        # This avoids cloning/pulling source code when the container starts.
+        SGLANG_OMNI_VERSION: ${SGLANG_OMNI_VERSION:-0.1.3}
+
+    image: local/sglang-omni:${SGLANG_OMNI_VERSION:-0.1.3}
+    container_name: sgl-omni
+
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 2m
+
+    environment:
+      # ------------------------------------------------------------
+      # Model selection
+      # ------------------------------------------------------------
+      #
+      # Intentionally NO DEFAULT.
+      #
+      # Usually:
+      #   /models/<ordinary-local-model-repository>
+      #
+      SGLANG_OMNI_MODEL_PATH: ${SGLANG_OMNI_MODEL_PATH:?SGLANG_OMNI_MODEL_PATH must be set, e.g. /models/MyModelRepo}
+
+      # Optional raw additional arguments passed to `sgl-omni serve`.
+      SGLANG_OMNI_EXTRA_ARGS: "${SGLANG_OMNI_EXTRA_ARGS:-}"
+
+
+      # ------------------------------------------------------------
+      # Upstream image behavior
+      # ------------------------------------------------------------
+      #
+      # Critical:
+      # The upstream Docker entrypoint otherwise clones/pulls sglang-omni
+      # from GitHub on EVERY container startup.
+      #
+      # Our Dockerfile installs the selected release during image build,
+      # therefore runtime source checkout is neither necessary nor wanted.
+      SGLANG_OMNI_AUTO_CLONE: "0"
+
+
+      # ------------------------------------------------------------
+      # Hugging Face: STRICTLY OFFLINE
+      # ------------------------------------------------------------
+      #
+      # Direct /models/... paths are the normal model source.
+      #
+      # /hf-cache exists only as compatibility for model components which
+      # internally resolve a Hugging Face repo ID through huggingface_hub.
+      #
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+
+      # hf-cache-mapper synthetic Hub cache.
+      HF_HUB_CACHE: /hf-cache
+
+      # Compatibility with older libraries still inspecting the legacy name.
+      HUGGINGFACE_HUB_CACHE: /hf-cache
+
+
+      # ------------------------------------------------------------
+      # Writable application/cache state
+      # ------------------------------------------------------------
+      #
+      # HF_HUB_CACHE remains separately fixed to the READ-ONLY mapper cache.
+      # HF_HOME is writable for non-repository HF state / dynamic modules.
+      #
+      HF_HOME: /data/huggingface
+      XDG_CACHE_HOME: /data/cache
+      TORCH_HOME: /data/torch
+
+
+      # General privacy convention used elsewhere in the stack.
+      DO_NOT_TRACK: "1"
+
+
+    command:
+      - /bin/bash
+      - -lc
+      - |
+        exec sgl-omni serve \
+          --model-path "$${SGLANG_OMNI_MODEL_PATH}" \
+          --host 0.0.0.0 \
+          --port 8699 \
+          $${SGLANG_OMNI_EXTRA_ARGS}
+
+
+    volumes:
+      # Persistent application/runtime cache data.
+      - ./data:/data:rw
+
+      # Ordinary model repositories.
+      #
+      # Example:
+      #   host:
+      #     /home/evan/Models/Qwen3-Whatever/
+      #
+      #   container:
+      #     /models/Qwen3-Whatever/
+      #
+      - type: bind
+        source: ${SGLANG_OMNI_MODELS_PATH:-/home/evan/Models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+
+      # Synthetic Hugging Face Hub cache generated by hf-cache-mapper.
+      #
+      # This is NOT the primary model source.
+      - type: bind
+        source: ${HF_CACHE_PATH:-/home/evan/.hf-cache}
+        target: /hf-cache
+        read_only: true
+        bind:
+          create_host_path: false
+
+
+    # Multi-process CUDA workloads benefit from shared host IPC.
+    ipc: host
+
+
+    ports:
+      - "127.0.0.1:${SGLANG_OMNI_PORT:-8699}:8699"
+
+
+    networks:
+      - ai-backend
+
+
+    # Startup time varies enormously by model, pipeline and compilation work.
+    # Avoid encoding model-specific timing assumptions into this generic server.
+    healthcheck:
+      disable: true
+
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu
